@@ -8,15 +8,14 @@
 #   ::et_camera::apply_live_settings $settings
 #
 # settings keys (all optional):
+#   adc_bit_depth   ADCBitDepth (Lucid: Bits8|Bits10|Bits12), set first: fewer
+#                   bits raise the maximum frame rate, so the frame time below
+#                   is checked against the new limit. The labtracker Triton
+#                   shows column-block offsets at Bits8, so it runs Bits10.
 #   exposure_us     camera::configureExposure
 #   gain_db         camera::configureGain
 #   orientation     {reverseX reverseY} -> camera::configureImageOrientation
 #   binning         {h v}               -> camera::configureBinning
-#   adc_bits        8|10|12: sensor ADC depth (Lucid ADCBitDepth). The source
-#                   opens at the shallowest (frames are Mono8, so deeper bits
-#                   are truncated in the camera anyway) because more bits read
-#                   out slower and lower the maximum frame rate. Only worth
-#                   raising together with a deeper PixelFormat (nodes).
 #   fps             camera::configureFrameRate
 #   frame_time_us   AcquisitionFrameTime node (Lucid); falls back to fps = 1e6/t
 #   strobe          {line N mode Output source ExposureActive inverter 0|1}
@@ -33,12 +32,20 @@
 #                   offset from master. Do this before acquisition starts: the
 #                   clock steps when it locks.
 #
-# Values are applied in that order (geometry before frame rate, so the rate
-# limits are those of the final ROI/binning; PTP last).
+# Values are applied in that order (ADC depth and geometry before frame rate,
+# so the rate limits are those of the final settings; PTP last).
 
 namespace eval ::et_camera {
 
     proc apply_live_settings {settings} {
+        if {[dict exists $settings adc_bit_depth]} {
+            set b [dict get $settings adc_bit_depth]
+            if {[catch {camera::node ADCBitDepth $b} got]} {
+                puts "ADCBitDepth $b not settable: $got"
+            } else {
+                puts "ADCBitDepth = $got"
+            }
+        }
         if {[dict exists $settings exposure_us]} {
             camera::configureExposure [dict get $settings exposure_us]
         }
@@ -50,12 +57,6 @@ namespace eval ::et_camera {
         }
         if {[dict exists $settings binning]} {
             camera::configureBinning {*}[dict get $settings binning]
-        }
-        if {[dict exists $settings adc_bits]} {
-            set bits [dict get $settings adc_bits]
-            if {[catch {camera::node ADCBitDepth Bits$bits} err]} {
-                puts "ADC bit depth $bits not set ($err)"
-            }
         }
         if {[dict exists $settings frame_time_us]} {
             set t [dict get $settings frame_time_us]
@@ -81,7 +82,12 @@ namespace eval ::et_camera {
         }
         if {[dict exists $settings nodes]} {
             foreach {name value} [dict get $settings nodes] {
-                camera::node $name $value
+                # report the value read back; one bad node shouldn't skip the rest
+                if {[catch {camera::node $name $value} got]} {
+                    puts "Node $name $value: $got"
+                } else {
+                    puts "Node $name = $got"
+                }
             }
         }
         if {[dict exists $settings ptp]} {

@@ -198,7 +198,7 @@ bool LucidCameraSource::initializeCamera() {
                 << "); frames will be converted" << std::endl;
     }
     color = false;
-    configureAdcBitDepth();
+    checkAdcBitDepth();
 
     Arena::SetNodeValue<GenICam::gcstring>(nm, "AcquisitionMode", "Continuous");
 
@@ -232,51 +232,25 @@ bool LucidCameraSource::initializeCamera() {
   }
 }
 
-// Match the sensor's ADC to the Mono8 we deliver. The Triton (IMX273) keeps
-// its ADC depth (Bits8/10/12) separately from PixelFormat and reads out
-// slower at more bits (12-bit capped 720x540 2x2-binned at ~320 Hz). With
-// Mono8 out, a 12-bit ADC only gets truncated to 8 bits in the camera,
-// so it costs frame rate for nothing. Scripts that want the deeper ADC
-// (e.g. with a 12/16-bit PixelFormat) set it with
-//   camera::node ADCBitDepth Bits12      (et_camera: adc_bits 12)
-// The camera remembers the depth across sessions, so set it every open.
-void LucidCameraSource::configureAdcBitDepth() {
+// Report the sensor ADC depth (ADCBitDepth: Bits8/10/12), which bounds the
+// frame rate: the IMX273 reads out slower at more bits. It is left as the
+// camera has it; the launcher picks it (et_camera adc_bit_depth, applied
+// before the frame rate). Not forced to the fastest: on the labtracker
+// Triton Bits8 adds fixed column-block offsets (0/64/128/192) to the Mono8
+// image, so that rig runs Bits10. The node is writable only while the
+// stream is stopped (camera::node handles that).
+void LucidCameraSource::checkAdcBitDepth() {
   GenApi::INodeMap* nm = impl_->nodeMap;
   if (!nm) return;
   try {
-    GenApi::CEnumerationPtr pf = nm->GetNode("PixelFormat");
-    if (!pf.IsValid() || !GenApi::IsReadable(pf) ||
-        pf->GetCurrentEntry()->GetSymbolic() != "Mono8")
-      return;
-
     GenApi::CEnumerationPtr adc = nm->GetNode("ADCBitDepth");
     if (!adc.IsValid() || !GenApi::IsReadable(adc)) return;  // not on this model
-
-    // Shallowest available entry, by the number in its name (Bits8 -> 8)
-    GenApi::NodeList_t entries;
-    adc->GetEntries(entries);
-    GenApi::CEnumEntryPtr best;
-    int best_bits = 1000;
-    for (size_t i = 0; i < entries.size(); i++) {
-      GenApi::CEnumEntryPtr e = entries[i];
-      if (!e.IsValid() || !GenApi::IsAvailable(e)) continue;
-      const char* s = e->GetSymbolic().c_str();
-      while (*s && !isdigit((unsigned char)*s)) s++;
-      int bits = *s ? atoi(s) : 1000;
-      if (bits < best_bits) { best_bits = bits; best = e; }
-    }
     GenApi::CEnumEntryPtr cur = adc->GetCurrentEntry();
-    if (!best.IsValid() || !cur.IsValid() || cur->GetValue() == best->GetValue()) return;
-    if (!GenApi::IsWritable(adc)) {
-      std::cerr << "ADCBitDepth is " << cur->GetSymbolic()
-                << " and not writable now; frame rate may be limited" << std::endl;
-      return;
-    }
-    std::cout << "ADC bit depth " << cur->GetSymbolic() << " -> "
-              << best->GetSymbolic() << " (frames are Mono8)" << std::endl;
-    adc->SetIntValue(best->GetValue());
+    if (!cur.IsValid()) return;
+    GenICam::gcstring cur_name = cur->GetSymbolic();
+    std::cout << "ADC bit depth " << cur_name << std::endl;
   } catch (GenICam::GenericException& ge) {
-    std::cerr << "Could not set ADCBitDepth (" << ge.what() << ")" << std::endl;
+    std::cerr << "ADCBitDepth: " << ge.what() << std::endl;
   }
 }
 
@@ -536,7 +510,8 @@ void LucidCameraSource::resolveTTLLine() {
     if (!lineSelector.IsValid() || !GenApi::IsReadable(lineSelector)) return;
 
     auto lineNumber = [](GenApi::CEnumEntryPtr e) -> int {
-      const char* sym = e->GetSymbolic().c_str();  // e.g. "Line0"
+      GenICam::gcstring name = e->GetSymbolic();  // e.g. "Line0"
+      const char* sym = name.c_str();
       return (strncmp(sym, "Line", 4) == 0 && isdigit((unsigned char)sym[4])) ? atoi(sym + 4) : -1;
     };
     auto isInput = [&]() -> bool {
@@ -1032,7 +1007,7 @@ bool LucidCameraSource::setNodeValue(const std::string& name, const std::string&
 
   bool ok = genicamSetNode(nm, name, value, error);
 
-  // The write may have moved the rate (AcquisitionFrameTime, ADCBitDepth,
+  // The write may have moved the rate (AcquisitionFrameTime, PixelFormat,
   // Width, ...); a command (e.g. PtpDataSetLatch) cannot
   try {
     if (ok && node && node->GetPrincipalInterfaceType() != GenApi::intfICommand)

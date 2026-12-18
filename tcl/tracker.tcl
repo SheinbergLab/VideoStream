@@ -16,17 +16,22 @@ source [file join [file dirname [info script]] viewer_settings.tcl]
 source [file join [file dirname [info script]] dserv_link.tcl]
 
 # Live-camera settings per backend, applied once by go_live (see et_camera.tcl).
-# Lucid: 430 us exposure at 250 Hz (4001 us frame time), Line1 drives the IR
-# source for the duration of the exposure (ExposureActive, inverted for the
-# active-low driver input) so illumination and shutter are synced, and the
-# camera clock follows the LAN's PTP grandmaster (the dserv host) so frame
-# timestamps are comparable with dserv datapoint timestamps.
+# Lucid (labtracker rig): 430 us exposure at 250 Hz (4001 us frame time) on
+# a 10-bit ADC (Bits8 adds column-block offsets on this camera). Line2
+# drives the IR source for the duration of the exposure (ExposureActive, not
+# inverted) so illumination and shutter are synced; Line4's external voltage
+# output is switched on (VoltageExternalEnable) and LineSelector is left on
+# the TTL input. The camera clock follows the LAN's PTP grandmaster (the
+# dserv host) so frame timestamps are comparable with dserv datapoint times.
+# Viewer-saved exposure/gain/rate/binning override these (viewer_settings).
 set ::camera_live_settings {
     flir  {exposure_us 700.0 gain_db 8.5 orientation {1 0} binning {2 2} fps 250.0
            ptp {slave_only 1 wait_s 20}}
-    lucid {exposure_us 430.0 gain_db 8.5 orientation {1 0} binning {2 2} frame_time_us 4001
-           strobe {line 1 mode Output source ExposureActive inverter 1}
+    lucid {adc_bit_depth Bits10
+           exposure_us 430.0 gain_db 8.5 orientation {1 0} binning {2 2} frame_time_us 4001
+           strobe {line 2 mode Output source ExposureActive inverter 0}
            ttl_line 0
+           nodes {LineSelector Line4 VoltageExternalEnable 1 LineSelector Line0}
            ptp {slave_only 1 wait_s 20}}
 }
 

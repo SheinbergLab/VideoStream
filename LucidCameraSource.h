@@ -51,7 +51,7 @@ private:
   bool initializeCamera();
   bool configureStreamDefaults();
   bool configureChunkData(bool enable, bool verbose = false);
-  void configureAdcBitDepth();
+  void checkAdcBitDepth();
   void resolveTTLLine();
   bool getLineStatus();
   void refreshGeometry();
