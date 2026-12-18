@@ -964,6 +964,8 @@ bool LucidCameraSource::configureChunkData(bool enable, bool verbose) {
 namespace {
 using namespace GenApi;
 using namespace GenICam;
+// GenICam::GenericException is not a std::exception
+#define GENICAM_NODEOPS_VENDOR_EXCEPTION GenICam::GenericException
 #include "GenICamNodeOps.inl"
 }
 

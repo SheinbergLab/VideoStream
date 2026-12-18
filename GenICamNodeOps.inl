@@ -4,6 +4,33 @@
 // (Spinnaker nests the GenICam reference implementation under Spinnaker::,
 // Lucid ships it at global scope) so the same code serves both SDKs. Only
 // the standard GenApi interfaces are used.
+//
+// Errors must not escape: these run inside Tcl commands, and an exception
+// unwinding through Tcl's C frames terminates the process. Spinnaker's
+// exceptions derive from std::exception, but the GenICam reference
+// implementation's (Lucid) do not, so the includer names its exception type
+// in GENICAM_NODEOPS_VENDOR_EXCEPTION to keep its message; anything else
+// still lands in catch (...).
+#ifdef GENICAM_NODEOPS_VENDOR_EXCEPTION
+#define GENICAM_NODEOPS_VENDOR_CATCH(err, name)                             \
+  catch (GENICAM_NODEOPS_VENDOR_EXCEPTION& e) {                             \
+    err = name + ": " + e.what();                                           \
+    return false;                                                           \
+  }
+#else
+#define GENICAM_NODEOPS_VENDOR_CATCH(err, name)
+#endif
+
+#define GENICAM_NODEOPS_CATCH(err, name)                                    \
+  catch (std::exception& e) {                                               \
+    err = name + ": " + e.what();                                           \
+    return false;                                                           \
+  }                                                                         \
+  GENICAM_NODEOPS_VENDOR_CATCH(err, name)                                   \
+  catch (...) {                                                             \
+    err = name + ": unexpected error";                                      \
+    return false;                                                           \
+  }
 
 static const char* genicamAccessName(EAccessMode m) {
   switch (m) {
@@ -36,10 +63,13 @@ static bool genicamNodeInfo(INodeMap* nm, const std::string& name,
         CIntegerPtr p(node);
         if (IsReadable(p)) {
           info.value = std::to_string(p->GetValue());
-          info.min = (double)p->GetMin();
-          info.max = (double)p->GetMax();
-          info.inc = (double)p->GetInc();
-          info.has_range = true;
+          // the range can be unreadable when the value is (best effort)
+          try {
+            info.min = (double)p->GetMin();
+            info.max = (double)p->GetMax();
+            info.inc = (double)p->GetInc();
+            info.has_range = true;
+          } catch (...) {}
           try { info.unit = p->GetUnit().c_str(); } catch (...) {}
         }
         break;
@@ -49,10 +79,12 @@ static bool genicamNodeInfo(INodeMap* nm, const std::string& name,
         CFloatPtr p(node);
         if (IsReadable(p)) {
           info.value = std::to_string(p->GetValue());
-          info.min = p->GetMin();
-          info.max = p->GetMax();
+          try {
+            info.min = p->GetMin();
+            info.max = p->GetMax();
+            info.has_range = true;
+          } catch (...) {}
           try { if (p->HasInc()) info.inc = p->GetInc(); } catch (...) {}
-          info.has_range = true;
           try { info.unit = p->GetUnit().c_str(); } catch (...) {}
         }
         break;
@@ -97,10 +129,7 @@ static bool genicamNodeInfo(INodeMap* nm, const std::string& name,
       }
     }
     return true;
-  } catch (std::exception& e) {
-    err = name + ": " + e.what();
-    return false;
-  }
+  } GENICAM_NODEOPS_CATCH(err, name)
 }
 
 static bool genicamParseBool(const std::string& s, bool& out) {
@@ -179,10 +208,10 @@ static bool genicamSetNode(INodeMap* nm, const std::string& name,
   } catch (std::invalid_argument&) {
     err = name + ": bad value '" + value + "'";
     return false;
-  } catch (std::exception& e) {
-    err = name + ": " + e.what();
+  } catch (std::out_of_range&) {
+    err = name + ": value '" + value + "' out of range";
     return false;
-  }
+  } GENICAM_NODEOPS_CATCH(err, name)
 }
 
 // Names of all feature nodes (categories excluded)
