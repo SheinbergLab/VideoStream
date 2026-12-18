@@ -2,6 +2,8 @@
 // namespaces (camera::, flir::, lucid::); each command finds the active
 // source through ICameraControl, so FLIR and Lucid share this file.
 
+#include <cmath>
+#include <cstdio>
 #include <iostream>
 #include <map>
 #include <string>
@@ -95,6 +97,72 @@ static Tcl_Obj* binningDict(Tcl_Interp* interp, ICameraControl* cam) {
 }
 
 /*********************************************************************/
+/*                      strobe duty check                            */
+/*********************************************************************/
+
+// Exposure as a fraction of the frame period, or -1 if either is unknown.
+static double strobeDuty(ICameraControl* cam) {
+  double exposure_us = cam->getExposureTime();
+  double rate = cam->getFrameRate();
+  if (exposure_us <= 0 || rate <= 0) return -1;
+  return exposure_us * rate / 1.0e6;
+}
+
+static bool g_duty_check_pending = false;
+static bool g_duty_check_report = false;
+
+// Runs when the interpreter is idle, i.e. after the whole script or eval that
+// changed the exposure or rate has finished: a reconfigure that passes through
+// a long exposure at the old rate on its way to a valid pair doesn't warn.
+static void strobeDutyCheckIdle(ClientData) {
+  g_duty_check_pending = false;
+  bool report = g_duty_check_report;
+  g_duty_check_report = false;
+
+  ICameraControl* cam = dynamic_cast<ICameraControl*>(g_frameSource);
+  if (!cam) return;
+  ICameraControl::StrobeDuty& sd = cam->strobe_duty_;
+  if (sd.max <= 0) { sd.over = false; return; }
+  double duty = strobeDuty(cam);
+  if (duty < 0) return;
+
+  float exposure = cam->getExposureTime();
+  float rate = cam->getFrameRate();
+  double rate_d = rate;
+  // A little slack: the camera rounds a requested exposure to its own step
+  bool over = duty > sd.max * 1.001;
+  bool changed = exposure != sd.checked_exposure || rate != sd.checked_rate;
+
+  char msg[320];
+  if (over && (changed || !sd.over || report)) {
+    snprintf(msg, sizeof msg,
+             "WARNING: strobe duty %.1f%% (%.0f us exposure at %.1f Hz) exceeds"
+             " the light source's max_duty %.1f%%: it may skip pulses and leave"
+             " frames dark. At this rate keep the exposure <= %.0f us.",
+             duty * 100, (double)exposure, rate_d, sd.max * 100,
+             std::floor(sd.max * 1.0e6 / rate_d));
+    std::cerr << msg << std::endl;
+  } else if (!over && (sd.over || report)) {
+    snprintf(msg, sizeof msg,
+             "Strobe duty %.1f%% (%.0f us at %.1f Hz), max_duty %.1f%%",
+             duty * 100, (double)exposure, rate_d, sd.max * 100);
+    std::cout << msg << std::endl;
+  }
+  sd.over = over;
+  sd.checked_exposure = exposure;
+  sd.checked_rate = rate;
+}
+
+// Check the strobe duty once the current command and its script are done.
+// report: print the duty even when nothing changed (on setting the limit).
+static void scheduleStrobeDutyCheck(bool report = false) {
+  if (report) g_duty_check_report = true;
+  if (g_duty_check_pending) return;
+  g_duty_check_pending = true;
+  Tcl_DoWhenIdle(strobeDutyCheckIdle, NULL);
+}
+
+/*********************************************************************/
 /*                      camera commands                              */
 /*********************************************************************/
 
@@ -131,6 +199,12 @@ static int getSettingsCmd(ClientData clientData, Tcl_Interp *interp,
   Tcl_DictObjPut(interp, settingsDict,
                  Tcl_NewStringObj("ttl_line", -1),
                  Tcl_NewIntObj(cam->getTTLLine()));
+  Tcl_DictObjPut(interp, settingsDict,
+                 Tcl_NewStringObj("strobe_duty", -1),
+                 Tcl_NewDoubleObj(strobeDuty(cam)));
+  Tcl_DictObjPut(interp, settingsDict,
+                 Tcl_NewStringObj("strobe_max_duty", -1),
+                 Tcl_NewDoubleObj(cam->strobe_duty_.max));
   Tcl_DictObjPut(interp, settingsDict,
                  Tcl_NewStringObj("vendor", -1),
                  Tcl_NewStringObj(cam->vendorName(), -1));
@@ -236,6 +310,7 @@ static int configureExposureCmd(ClientData clientData, Tcl_Interp *interp,
     Tcl_AppendResult(interp, argv[0], ": error configuring exposure", NULL);
     return TCL_ERROR;
   }
+  scheduleStrobeDutyCheck();
   Tcl_SetObjResult(interp, Tcl_NewDoubleObj(cam->settings_.exposure_time));
   return TCL_OK;
 }
@@ -295,6 +370,7 @@ static int configureFrameRateCmd(ClientData clientData, Tcl_Interp *interp,
     Tcl_AppendResult(interp, argv[0], ": error configuring frame rate", NULL);
     return TCL_ERROR;
   }
+  scheduleStrobeDutyCheck();
   Tcl_SetObjResult(interp, Tcl_NewDoubleObj(actual_fr));
   return TCL_OK;
 }
@@ -375,6 +451,7 @@ static int configureBinningCmd(ClientData clientData, Tcl_Interp *interp,
     Tcl_AppendResult(interp, argv[0], ": failed to configure binning", NULL);
     return TCL_ERROR;
   }
+  scheduleStrobeDutyCheck();  // binning can lower the maximum rate
   Tcl_SetObjResult(interp, binningDict(interp, cam));
   return TCL_OK;
 }
@@ -406,6 +483,7 @@ static int configureROICmd(ClientData clientData, Tcl_Interp *interp,
     Tcl_AppendResult(interp, argv[0], ": error configuring ROI", NULL);
     return TCL_ERROR;
   }
+  scheduleStrobeDutyCheck();
   Tcl_SetObjResult(interp, roiDict(interp, cam));
   return TCL_OK;
 }
@@ -508,6 +586,35 @@ static int vendorCmd(ClientData clientData, Tcl_Interp *interp,
   return TCL_OK;
 }
 
+// <ns>::strobeMaxDuty ?fraction? -> query/set the longest exposure the
+// strobed light source accepts, as a fraction of the frame period (0.10 =
+// 10%; 0 = no limit). Exposure x frame rate above it logs a warning.
+static int strobeMaxDutyCmd(ClientData clientData, Tcl_Interp *interp,
+                            int objc, Tcl_Obj *const objv[])
+{
+  ICameraControl* cam = requireCamera(clientData, interp, Tcl_GetString(objv[0]));
+  if (!cam) return TCL_ERROR;
+
+  if (objc > 2) {
+    Tcl_WrongNumArgs(interp, 1, objv, "?fraction?");
+    return TCL_ERROR;
+  }
+  if (objc == 2) {
+    double d;
+    if (Tcl_GetDoubleFromObj(interp, objv[1], &d) != TCL_OK) return TCL_ERROR;
+    if (d < 0 || d > 1) {
+      Tcl_SetObjResult(interp, Tcl_NewStringObj(
+          "max duty is a fraction of the frame period: 0..1 (0 = no limit)", -1));
+      return TCL_ERROR;
+    }
+    cam->strobe_duty_.max = d;
+    cam->strobe_duty_.over = false;
+    if (d > 0) scheduleStrobeDutyCheck(true);
+  }
+  Tcl_SetObjResult(interp, Tcl_NewDoubleObj(cam->strobe_duty_.max));
+  return TCL_OK;
+}
+
 /*********************************************************************/
 /*              generic GenICam node access commands                 */
 /*********************************************************************/
@@ -564,6 +671,15 @@ static int nodeCmd(ClientData clientData, Tcl_Interp *interp,
   if (!cam->getNodeInfo(name, info, err)) {
     Tcl_SetObjResult(interp, Tcl_NewStringObj(err.c_str(), -1));
     return TCL_ERROR;
+  }
+  if (objc == 3) {
+    // A raw ExposureTime write bypasses configureExposure: keep the cached
+    // value current. Any write may move the rate (AcquisitionFrameTime,
+    // ADCBitDepth, PixelFormat, ...), so recheck the strobe duty.
+    if (name == "ExposureTime" && !info.value.empty()) {
+      try { cam->settings_.exposure_time = std::stof(info.value); } catch (...) {}
+    }
+    scheduleStrobeDutyCheck();
   }
   Tcl_SetObjResult(interp, Tcl_NewStringObj(info.value.c_str(), -1));
   return TCL_OK;
@@ -702,6 +818,7 @@ int add_camera_commands(Tcl_Interp *interp, const char* ns, bool available)
 
   objcmd("ttlLine", ttlLineCmd);
   objcmd("lineStatusAll", lineStatusAllCmd);
+  objcmd("strobeMaxDuty", strobeMaxDutyCmd);
 
   objcmd("node", nodeCmd);
   objcmd("nodeInfo", nodeInfoCmd);

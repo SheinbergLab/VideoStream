@@ -18,9 +18,15 @@
 #   binning         {h v}               -> camera::configureBinning
 #   fps             camera::configureFrameRate
 #   frame_time_us   AcquisitionFrameTime node (Lucid); falls back to fps = 1e6/t
-#   strobe          {line N mode Output source ExposureActive inverter 0|1}
+#   strobe          {line N mode Output source ExposureActive inverter 0|1
+#                    ?max_duty F?}
 #                   -> camera::configureLine, i.e. an output that follows the
-#                   exposure so a light source is synced to the shutter
+#                   exposure so a light source is synced to the shutter.
+#                   max_duty: the longest exposure the light source accepts,
+#                   as a fraction of the frame period (0.10 = 10%). Driven
+#                   past it a source can skip pulses and leave every other
+#                   frame dark, so exposure x rate above it logs a warning
+#                   (camera::strobeMaxDuty; omitted = no check).
 #   ttl_line        N: the INPUT line whose state is recorded per frame as
 #                   line_status (obs sync wire) -> camera::ttlLine. Set it
 #                   explicitly when a strobe is configured: the default is
@@ -75,6 +81,12 @@ namespace eval ::et_camera {
             set r [camera::configureLine [dict get $s line] \
                        [dict get $s mode] [dict get $s source] [dict get $s inverter]]
             puts "Strobe line: $r"
+            # set even when absent, so a limit from a previous light source
+            # doesn't linger
+            set d [expr {[dict exists $s max_duty] ? [dict get $s max_duty] : 0}]
+            if {[catch {camera::strobeMaxDuty $d} err]} {
+                puts "Strobe max_duty $d: $err"
+            }
         }
         if {[dict exists $settings ttl_line]} {
             camera::ttlLine [dict get $settings ttl_line]

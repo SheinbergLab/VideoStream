@@ -19,7 +19,10 @@ source [file join [file dirname [info script]] dserv_link.tcl]
 # Lucid (labtracker rig): 430 us exposure at 250 Hz (4001 us frame time) on
 # a 10-bit ADC (Bits8 adds column-block offsets on this camera). Line2
 # drives the IR source for the duration of the exposure (ExposureActive, not
-# inverted) so illumination and shutter are synced; Line4's external voltage
+# inverted) so illumination and shutter are synced. The IR source is rated
+# for 10% duty: past it, it fires on every other exposure only, so the log
+# warns when exposure x rate exceeds max_duty (430 us x 250 Hz is 10.75%; at
+# 501 Hz keep the exposure <= 199 us). Line4's external voltage
 # output is switched on (VoltageExternalEnable) and LineSelector is left on
 # the TTL input. The camera clock follows the LAN's PTP grandmaster (the
 # dserv host) so frame timestamps are comparable with dserv datapoint times.
@@ -29,7 +32,7 @@ set ::camera_live_settings {
            ptp {slave_only 1 wait_s 20}}
     lucid {adc_bit_depth Bits10
            exposure_us 430.0 gain_db 8.5 orientation {1 0} binning {2 2} frame_time_us 4001
-           strobe {line 2 mode Output source ExposureActive inverter 0}
+           strobe {line 2 mode Output source ExposureActive inverter 0 max_duty 0.10}
            ttl_line 0
            nodes {LineSelector Line4 VoltageExternalEnable 1 LineSelector Line0}
            ptp {slave_only 1 wait_s 20}}

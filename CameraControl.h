@@ -25,6 +25,17 @@ public:
     bool acquisition_running = false;
   } settings_;
 
+  // Longest exposure the strobed light source accepts, as a fraction of the
+  // frame period (0 = no limit). A source driven past it can skip pulses,
+  // leaving every other frame dark; exceeding it logs a warning
+  // (<ns>::strobeMaxDuty, et_camera strobe max_duty).
+  struct StrobeDuty {
+    double max = 0.0;
+    bool over = false;            // last check was over the limit
+    float checked_exposure = -1;  // values of the last warning
+    float checked_rate = -1;
+  } strobe_duty_;
+
   struct ROIConstraints {
     int width_min, width_max, width_inc;
     int height_min, height_max, height_inc;
