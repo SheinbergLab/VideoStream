@@ -4,6 +4,7 @@
 #include <atomic>
 #include <thread>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cctype>
 #include <cstdlib>
@@ -184,6 +185,7 @@ bool LucidCameraSource::initializeCamera() {
                 << "); frames will be converted" << std::endl;
     }
     color = false;
+    configureAdcBitDepth();
 
     Arena::SetNodeValue<GenICam::gcstring>(nm, "AcquisitionMode", "Continuous");
 
@@ -214,6 +216,54 @@ bool LucidCameraSource::initializeCamera() {
   } catch (GenICam::GenericException& ge) {
     std::cerr << "Error initializing Lucid camera: " << ge.what() << std::endl;
     return false;
+  }
+}
+
+// Match the sensor's ADC to the Mono8 we deliver. The Triton (IMX273) keeps
+// its ADC depth (Bits8/10/12) separately from PixelFormat and reads out
+// slower at more bits (12-bit capped 720x540 2x2-binned at ~320 Hz). With
+// Mono8 out, a 12-bit ADC only gets truncated to 8 bits in the camera,
+// so it costs frame rate for nothing. Scripts that want the deeper ADC
+// (e.g. with a 12/16-bit PixelFormat) set it with
+//   camera::node ADCBitDepth Bits12      (et_camera: adc_bits 12)
+// The camera remembers the depth across sessions, so set it every open.
+void LucidCameraSource::configureAdcBitDepth() {
+  GenApi::INodeMap* nm = impl_->nodeMap;
+  if (!nm) return;
+  try {
+    GenApi::CEnumerationPtr pf = nm->GetNode("PixelFormat");
+    if (!pf.IsValid() || !GenApi::IsReadable(pf) ||
+        pf->GetCurrentEntry()->GetSymbolic() != "Mono8")
+      return;
+
+    GenApi::CEnumerationPtr adc = nm->GetNode("ADCBitDepth");
+    if (!adc.IsValid() || !GenApi::IsReadable(adc)) return;  // not on this model
+
+    // Shallowest available entry, by the number in its name (Bits8 -> 8)
+    GenApi::NodeList_t entries;
+    adc->GetEntries(entries);
+    GenApi::CEnumEntryPtr best;
+    int best_bits = 1000;
+    for (size_t i = 0; i < entries.size(); i++) {
+      GenApi::CEnumEntryPtr e = entries[i];
+      if (!e.IsValid() || !GenApi::IsAvailable(e)) continue;
+      const char* s = e->GetSymbolic().c_str();
+      while (*s && !isdigit((unsigned char)*s)) s++;
+      int bits = *s ? atoi(s) : 1000;
+      if (bits < best_bits) { best_bits = bits; best = e; }
+    }
+    GenApi::CEnumEntryPtr cur = adc->GetCurrentEntry();
+    if (!best.IsValid() || !cur.IsValid() || cur->GetValue() == best->GetValue()) return;
+    if (!GenApi::IsWritable(adc)) {
+      std::cerr << "ADCBitDepth is " << cur->GetSymbolic()
+                << " and not writable now; frame rate may be limited" << std::endl;
+      return;
+    }
+    std::cout << "ADC bit depth " << cur->GetSymbolic() << " -> "
+              << best->GetSymbolic() << " (frames are Mono8)" << std::endl;
+    adc->SetIntValue(best->GetValue());
+  } catch (GenICam::GenericException& ge) {
+    std::cerr << "Could not set ADCBitDepth (" << ge.what() << ")" << std::endl;
   }
 }
 
@@ -267,11 +317,15 @@ bool LucidCameraSource::startAcquisition() {
         Arena::SetNodeValue<bool>(impl_->streamMap, "StreamAutoNegotiatePacketSize", false);
       } catch (GenICam::GenericException&) {}
     }
+    refreshFrameRate();
+    impl_->num_buffers = bufferCountForRate();
     impl_->device->StartStream(impl_->num_buffers);
     impl_->streaming = true;
     incomplete_frames_ = 0;
+    last_frame_id_ = -1;  // FrameId restarts at 1 on every StartStream
     packet_size_negotiated_ = true;
-    std::cout << "Lucid camera acquisition started" << std::endl;
+    std::cout << "Lucid camera acquisition started (" << impl_->num_buffers
+              << " buffers at " << fps << " Hz)" << std::endl;
 
     settings_.acquisition_running = true;
     fireSettingChanged("acquisition_running", "1");
@@ -320,6 +374,7 @@ bool LucidCameraSource::getNextFrame(cv::Mat& frame, FrameMetadata& metadata) {
 
     if (image->IsIncomplete()) {
       incomplete_frames_++;
+      last_frame_id_ = (int64_t)image->GetFrameId();  // counted here, not as lost
       std::cerr << "Image incomplete (frame " << image->GetFrameId()
                 << ", " << image->GetSizeFilled() << " bytes, "
                 << incomplete_frames_ << " total)" << std::endl;
@@ -329,6 +384,7 @@ bool LucidCameraSource::getNextFrame(cv::Mat& frame, FrameMetadata& metadata) {
 
     // If paused, release this frame and return cached frame
     if (paused_) {
+      last_frame_id_ = (int64_t)image->GetFrameId();  // not lost, just skipped
       impl_->device->RequeueBuffer(image);
 
       if (has_last_frame_) {
@@ -343,6 +399,17 @@ bool LucidCameraSource::getNextFrame(cv::Mat& frame, FrameMetadata& metadata) {
 
     metadata.frameID = (int64_t)image->GetFrameId();
     metadata.timestamp = (int64_t)image->GetTimestampNs();
+
+    // A gap in FrameId means frames were lost before reaching us (stream
+    // engine out of buffers, or packets lost beyond resend)
+    if (last_frame_id_ >= 0 && metadata.frameID > last_frame_id_ + 1) {
+      int64_t gap = metadata.frameID - last_frame_id_ - 1;
+      lost_frames_ += gap;
+      std::cerr << "Lucid: " << gap << " frame(s) lost before frame "
+                << metadata.frameID << " (" << lost_frames_ << " total, "
+                << impl_->num_buffers << " buffers)" << std::endl;
+    }
+    last_frame_id_ = metadata.frameID;
     metadata.systemTime = std::chrono::high_resolution_clock::now();
 
     // TTL status for this frame from the LineStatusAll chunk the camera
@@ -620,15 +687,26 @@ bool LucidCameraSource::configureFrameRate(float frameRate, float* actualRate) {
   }
 }
 
-float LucidCameraSource::getFrameRate() const {
-  if (!impl_ || !impl_->nodeMap) return fps;
+// Re-read the frame rate into the cache getFrameRate() serves. Called after
+// anything that can change it: a rate/frame-time write, binning, ROI, ADC
+// depth (the camera clamps the rate to the new maximum).
+void LucidCameraSource::refreshFrameRate() {
+  GenApi::INodeMap* nm = impl_->nodeMap;
+  if (!nm) return;
   try {
-    GenApi::CFloatPtr p = impl_->nodeMap->GetNode("AcquisitionFrameRate");
-    if (p.IsValid() && GenApi::IsReadable(p)) {
-      return (float)p->GetValue();
-    }
+    GenApi::CFloatPtr p = nm->GetNode("AcquisitionFrameRate");
+    if (p.IsValid() && GenApi::IsReadable(p)) fps = (float)p->GetValue();
   } catch (...) {}
-  return fps;
+}
+
+// Stream buffers to announce: about half a second of frames, so a stall in
+// the acquisition loop (a slow Tcl command, a burst of camera:: reads) is
+// absorbed instead of the stream engine dropping frames. Fixed at
+// StartStream; a later rate change applies at the next restart.
+size_t LucidCameraSource::bufferCountForRate() const {
+  const double headroom_s = 0.5;
+  size_t n = (size_t)std::ceil(std::max(1.0f, fps) * headroom_s);
+  return std::max<size_t>(20, std::min<size_t>(n, 512));
 }
 
 bool LucidCameraSource::getROIConstraints(ROIConstraints& c) {
@@ -764,6 +842,7 @@ bool LucidCameraSource::configureBinning(int horizontal, int vertical)
     if (GenApi::IsWritable(ptrHeight)) ptrHeight->SetValue(ptrHeight->GetMax());
 
     refreshGeometry();
+    refreshFrameRate();  // binning moves the maximum
 
     if (wasAcquiring) startAcquisition();
     return true;
@@ -833,6 +912,7 @@ bool LucidCameraSource::configureROI(int w, int h, int offsetX, int offsetY) {
       std::cerr << "Warning: ROI offset clamped to (" << offset_x << ", "
                 << offset_y << ")" << std::endl;
     }
+    refreshFrameRate();  // a taller ROI can lower the maximum
 
     if (wasAcquiring) startAcquisition();
     return ok;
@@ -912,19 +992,39 @@ bool LucidCameraSource::setNodeValue(const std::string& name, const std::string&
   if (!nm) { error = "camera not open"; return false; }
 
   // The Triton reports stale access modes after a stream stop (see
-  // setAutoOff); refresh before deciding whether the node is locked
-  try { nm->InvalidateNodes(); } catch (...) {}
-
-  // Features locked while streaming (Width, OffsetX, PixelFormat, ...):
-  // pause the stream around the write
+  // setAutoOff); refresh this node (and what depends on it) before deciding
+  // whether it is locked. Not the whole map: InvalidateNodes() would make
+  // every later read go back to the camera, and this runs on the
+  // acquisition thread (the viewer's PTP latch writes every few seconds).
+  // The full refresh stays as a fallback for a node that still looks locked
+  // while the stream is stopped (rare: script setup, not the live polls).
   bool restart = false;
+  GenApi::INode* node = nullptr;
   try {
-    GenApi::INode* node = nm->GetNode(name.c_str());
-    restart = impl_->streaming && node && !GenApi::IsWritable(node);
+    node = nm->GetNode(name.c_str());
+    if (node) {
+      node->InvalidateNode();
+      bool writable = GenApi::IsWritable(node);
+      if (!writable && !impl_->streaming) {
+        nm->InvalidateNodes();
+        writable = GenApi::IsWritable(node);
+      }
+      restart = impl_->streaming && !writable;
+    }
   } catch (...) {}
-  if (restart) stopAcquisition();
+  if (restart) {
+    stopAcquisition();
+    try { node->InvalidateNode(); } catch (...) {}
+  }
 
   bool ok = genicamSetNode(nm, name, value, error);
+
+  // The write may have moved the rate (AcquisitionFrameTime, ADCBitDepth,
+  // Width, ...); a command (e.g. PtpDataSetLatch) cannot
+  try {
+    if (ok && node && node->GetPrincipalInterfaceType() != GenApi::intfICommand)
+      refreshFrameRate();
+  } catch (...) {}
 
   if (restart) startAcquisition();
   return ok;

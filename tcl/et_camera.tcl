@@ -12,6 +12,11 @@
 #   gain_db         camera::configureGain
 #   orientation     {reverseX reverseY} -> camera::configureImageOrientation
 #   binning         {h v}               -> camera::configureBinning
+#   adc_bits        8|10|12: sensor ADC depth (Lucid ADCBitDepth). The source
+#                   opens at the shallowest (frames are Mono8, so deeper bits
+#                   are truncated in the camera anyway) because more bits read
+#                   out slower and lower the maximum frame rate. Only worth
+#                   raising together with a deeper PixelFormat (nodes).
 #   fps             camera::configureFrameRate
 #   frame_time_us   AcquisitionFrameTime node (Lucid); falls back to fps = 1e6/t
 #   strobe          {line N mode Output source ExposureActive inverter 0|1}
@@ -46,9 +51,17 @@ namespace eval ::et_camera {
         if {[dict exists $settings binning]} {
             camera::configureBinning {*}[dict get $settings binning]
         }
+        if {[dict exists $settings adc_bits]} {
+            set bits [dict get $settings adc_bits]
+            if {[catch {camera::node ADCBitDepth Bits$bits} err]} {
+                puts "ADC bit depth $bits not set ($err)"
+            }
+        }
         if {[dict exists $settings frame_time_us]} {
             set t [dict get $settings frame_time_us]
             if {[catch {camera::node AcquisitionFrameTime $t} err]} {
+                # (a frame time below what the ROI/binning/ADC allow is
+                # refused here rather than clamped like the fps path)
                 puts "AcquisitionFrameTime not settable ($err); using frame rate instead"
                 camera::configureFrameRate [expr {1.0e6 / $t}]
             }

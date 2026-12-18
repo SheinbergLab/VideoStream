@@ -43,12 +43,20 @@ private:
   bool has_last_frame_;
   long long incomplete_frames_ = 0;
 
+  // Frames the camera produced that never reached us (gaps in FrameId,
+  // e.g. the stream engine ran out of buffers while the loop was busy)
+  int64_t last_frame_id_ = -1;
+  long long lost_frames_ = 0;
+
   bool initializeCamera();
   bool configureStreamDefaults();
   bool configureChunkData(bool enable, bool verbose = false);
+  void configureAdcBitDepth();
   void resolveTTLLine();
   bool getLineStatus();
   void refreshGeometry();
+  void refreshFrameRate();
+  size_t bufferCountForRate() const;
 
 public:
   LucidCameraSource(int cameraId = 0, const std::string& serial = "",
@@ -61,7 +69,9 @@ public:
   int getWidth() const override { return width; }
   int getHeight() const override { return height; }
   bool isColor() const override { return color; }
-  float getFrameRate() const override;
+  // Cached: the acquisition loop asks every frame, and a node read there
+  // can turn into a network round trip to the camera
+  float getFrameRate() const override { return fps; }
   long long incompleteFrameCount() const override { return incomplete_frames_; }
   void close() override;
   bool supportsPause() const override { return true; }

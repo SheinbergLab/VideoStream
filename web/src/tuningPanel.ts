@@ -902,7 +902,7 @@ export function attachTuningPanel(
   function stopCameraLive() {
     window.clearInterval(liveTimer);
     liveTimer = 0;
-    window.clearInterval(ptpTimer);
+    window.clearTimeout(ptpTimer);
     ptpTimer = 0;
     ptpRow.el.hidden = true;
     showLive(null, null);
@@ -936,8 +936,11 @@ export function attachTuningPanel(
 
   // IEEE 1588 (PTP) state, read straight from the camera's nodes so it works
   // under any launcher script. The offset is a latched value: PtpDataSetLatch
-  // refreshes it first. Cameras without PTP nodes hide the row.
+  // refreshes it first. Cameras without PTP nodes hide the row. Each read is
+  // a round trip to the camera made between frames on VideoStream's
+  // acquisition thread, so poll quickly only while the clock is settling.
   const PTP_POLL_MS = 2000;
+  const PTP_POLL_SYNCED_MS = 15000;
   const PTP_EXPLAIN =
     "When synced, frame timestamps are on the grandmaster's clock and can be compared directly with dserv datapoint times.";
   let ptpTimer = 0;
@@ -968,6 +971,7 @@ export function attachTuningPanel(
   async function readPtp() {
     if (!cameraKey || ptpBusy || ptpUnsupported) return;
     ptpBusy = true;
+    let next = PTP_POLL_MS;
     try {
       const raw = await conn.sendEvalAsync(
         "catch {camera::node PtpDataSetLatch 1}; " +
@@ -975,6 +979,7 @@ export function attachTuningPanel(
       );
       const [enabled, status, servo, offset] = parseTclList(raw);
       if (cameraKey) showPtp(enabled === "1", status ?? "", servo ?? "", Number(offset));
+      if (enabled !== "1" || status === "Slave" || status === "Disabled" || status === "Master") next = PTP_POLL_SYNCED_MS;
     } catch (e) {
       if (String(e).includes("no such node")) {
         ptpUnsupported = true;
@@ -984,6 +989,16 @@ export function attachTuningPanel(
     } finally {
       ptpBusy = false;
     }
+    schedulePtp(next);
+  }
+
+  // A chain of timeouts rather than an interval, so the period can follow
+  // the sync state; stopCameraLive clears ptpTimer to end it.
+  function schedulePtp(ms: number) {
+    window.clearTimeout(ptpTimer);
+    ptpTimer = 0;
+    if (!cameraKey || ptpUnsupported || !liveTimer) return;
+    ptpTimer = window.setTimeout(() => void readPtp(), ms);
   }
 
   function startCameraLive() {
@@ -991,7 +1006,6 @@ export function attachTuningPanel(
     void readCameraLive();
     liveTimer = window.setInterval(() => void readCameraLive(), 500);
     void readPtp();
-    ptpTimer = window.setInterval(() => void readPtp(), PTP_POLL_MS);
   }
 
   async function setCamera(key: string | undefined) {
